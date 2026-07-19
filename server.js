@@ -7,9 +7,9 @@ import path from "path";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ---- Board config ----
-const WIDTH = 16;
+const WIDTH = 30;
 const HEIGHT = 16;
-const MINES = 40;
+const MINES = 99;
 
 // No-guess generation: how many random boards to try before giving up and
 // falling back to a best-effort board, and how large a frontier component the
@@ -32,6 +32,8 @@ function createGame() {
     started: false,
     over: false,
     won: false,
+    startedAt: null, // ms epoch when the board was generated (first click)
+    endedAt: null, // ms epoch when the game ended
   };
 }
 
@@ -301,6 +303,7 @@ function startBoard(safeX, safeY) {
   game.mineMap = board.mineMap;
   game.adjacent = board.adjacent;
   game.started = true;
+  game.startedAt = Date.now();
   if (board.guaranteed) {
     console.log(`No-guess board generated in ${board.attempts} attempt(s).`);
   } else {
@@ -320,6 +323,7 @@ function reveal(x, y) {
   if (game.mineMap[start]) {
     // Boom. Reveal every mine and end the game.
     game.over = true;
+    game.endedAt = Date.now();
     for (let i = 0; i < game.mineMap.length; i++) {
       if (game.mineMap[i]) game.revealed[i] = true;
     }
@@ -349,6 +353,7 @@ function checkWin() {
   }
   game.over = true;
   game.won = true;
+  game.endedAt = Date.now();
 }
 
 // Build the client-facing view. Hidden cells reveal nothing about mines.
@@ -363,6 +368,12 @@ function viewState() {
       cells[i] = ".";
     }
   }
+  // Clock: seconds since the first click, frozen when the game ends. The client
+  // ticks locally between broadcasts and resyncs to `elapsed` on each state.
+  const elapsed = game.startedAt
+    ? Math.floor(((game.endedAt || Date.now()) - game.startedAt) / 1000)
+    : 0;
+
   return {
     width: WIDTH,
     height: HEIGHT,
@@ -371,6 +382,8 @@ function viewState() {
     over: game.over,
     won: game.won,
     flagsUsed: game.flagged.filter(Boolean).length,
+    elapsed,
+    running: game.started && !game.over,
   };
 }
 

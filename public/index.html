@@ -59,13 +59,13 @@
         touch-action: manipulation;
       }
       .cell {
-        width: 30px;
-        height: 30px;
+        width: 25px;
+        height: 25px;
         display: flex;
         align-items: center;
         justify-content: center;
         font-weight: 700;
-        font-size: 15px;
+        font-size: 13px;
         background: var(--hidden);
         cursor: pointer;
       }
@@ -84,6 +84,7 @@
     <div class="bar">
       <span class="pill">👥 <span id="players">1</span> online</span>
       <span class="pill">💣 <span id="mines">–</span></span>
+      <span class="pill">⏱️ <span id="clock">0:00</span></span>
       <button id="reset">New game</button>
     </div>
     <div id="status"></div>
@@ -97,13 +98,37 @@
       const statusEl = document.getElementById("status");
       const playersEl = document.getElementById("players");
       const minesEl = document.getElementById("mines");
+      const clockEl = document.getElementById("clock");
 
       let W = 0, H = 0;
+
+      // Clock: resync to the server's `elapsed` on each state, tick locally
+      // between broadcasts so it counts up smoothly even with no moves.
+      let clockElapsed = 0;
+      let clockRunning = false;
+      let clockSyncTs = 0;
+
+      function fmtTime(total) {
+        const m = Math.floor(total / 60);
+        const s = total % 60;
+        return `${m}:${String(s).padStart(2, "0")}`;
+      }
+      function renderClock() {
+        let secs = clockElapsed;
+        if (clockRunning) secs += (performance.now() - clockSyncTs) / 1000;
+        clockEl.textContent = fmtTime(Math.floor(secs));
+      }
+      setInterval(renderClock, 250);
 
       function render(state) {
         W = state.width;
         H = state.height;
         minesEl.textContent = Math.max(0, state.mines - state.flagsUsed);
+
+        clockElapsed = state.elapsed;
+        clockRunning = state.running;
+        clockSyncTs = performance.now();
+        renderClock();
 
         if (state.over) {
           statusEl.textContent = state.won
@@ -114,7 +139,7 @@
         }
 
         if (boardEl.childElementCount !== W * H) {
-          boardEl.style.gridTemplateColumns = `repeat(${W}, 30px)`;
+          boardEl.style.gridTemplateColumns = `repeat(${W}, 25px)`;
           boardEl.innerHTML = "";
           for (let i = 0; i < W * H; i++) {
             const cell = document.createElement("div");

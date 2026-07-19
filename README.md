@@ -1,9 +1,13 @@
 # Multiplayer Minesweeper
 
-A single-process, server-authoritative multiplayer Minesweeper. One shared board;
-everyone connected sees reveals and flags live. The Node server owns the mine
+A single-process, server-authoritative multiplayer Minesweeper on the **expert
+board (30×16, 99 mines)** with a shared game clock. One shared board; everyone
+connected sees reveals, flags, and the timer live. The Node server owns the mine
 layout — clients never receive hidden mine positions, so the board can't be cheated
 by inspecting network traffic.
+
+The clock starts on the first click, ticks locally in each client (resyncing to the
+server on every update), and freezes when the game ends.
 
 - **Backend:** Node + Express + Socket.IO (`server.js`) — holds the board in memory.
 - **Frontend:** static `public/index.html` served by the same process.
@@ -14,7 +18,8 @@ Every board is **guaranteed solvable by pure logic — no 50/50 guesses.** On th
 first click the server rolls a random layout (keeping the click safe), runs a
 logic-only solver, and discards the whole board and re-rolls if the solver can't
 clear it without guessing. It keeps re-rolling until a fully deducible board turns
-up (typically 1–6 tries, ~1 ms each). The solver uses single-constraint rules, the
+up (at expert density, typically ~14 tries, ~20 ms total per game — only ~7% of
+random expert boards are guess-free). The solver uses single-constraint rules, the
 subset rule, brute-force enumeration of each constraint group, and the global
 mine-count endgame — so it rules out true forced guesses, not just the obvious ones.
 
