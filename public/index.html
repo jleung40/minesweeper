@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Multiplayer Minesweeper</title>
+    <style>
+      :root {
+        --hidden: #b8c4d0;
+        --hidden-hi: #cdd7e1;
+        --revealed: #e7ecf1;
+        --line: #93a2b3;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+        padding: 24px 12px;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #f4f6f8;
+        color: #1c2530;
+        user-select: none;
+      }
+      h1 { margin: 0; font-size: 22px; }
+      .bar {
+        display: flex;
+        align-items: center;
+        gap: 18px;
+        flex-wrap: wrap;
+        justify-content: center;
+        font-size: 15px;
+      }
+      .pill {
+        background: #fff;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        padding: 6px 14px;
+      }
+      button {
+        font: inherit;
+        cursor: pointer;
+        padding: 6px 16px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: #fff;
+      }
+      button:hover { background: #eef2f6; }
+      #status { font-weight: 600; min-height: 20px; }
+      .board {
+        display: grid;
+        gap: 2px;
+        background: var(--line);
+        border: 2px solid var(--line);
+        border-radius: 6px;
+        touch-action: manipulation;
+      }
+      .cell {
+        width: 30px;
+        height: 30px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        font-size: 15px;
+        background: var(--hidden);
+        cursor: pointer;
+      }
+      .cell.hidden:hover { background: var(--hidden-hi); }
+      .cell.open { background: var(--revealed); cursor: default; }
+      .cell.mine { background: #e5534b; color: #fff; }
+      .cell.flag { color: #d1453b; }
+      .c1 { color: #1976d2; } .c2 { color: #388e3c; } .c3 { color: #d32f2f; }
+      .c4 { color: #7b1fa2; } .c5 { color: #b26a00; } .c6 { color: #0097a7; }
+      .c7 { color: #424242; } .c8 { color: #8d6e63; }
+      .hint { font-size: 13px; color: #5a6673; }
+    </style>
+  </head>
+  <body>
+    <h1>Multiplayer Minesweeper</h1>
+    <div class="bar">
+      <span class="pill">👥 <span id="players">1</span> online</span>
+      <span class="pill">💣 <span id="mines">–</span></span>
+      <button id="reset">New game</button>
+    </div>
+    <div id="status"></div>
+    <div id="board" class="board"></div>
+    <div class="hint">Left-click to reveal · Right-click (or long-press) to flag · The board is shared live with everyone here.</div>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script>
+      const socket = io();
+      const boardEl = document.getElementById("board");
+      const statusEl = document.getElementById("status");
+      const playersEl = document.getElementById("players");
+      const minesEl = document.getElementById("mines");
+
+      let W = 0, H = 0;
+
+      function render(state) {
+        W = state.width;
+        H = state.height;
+        minesEl.textContent = Math.max(0, state.mines - state.flagsUsed);
+
+        if (state.over) {
+          statusEl.textContent = state.won
+            ? "🎉 Cleared! Everybody wins."
+            : "💥 Boom — a mine was hit. Start a new game.";
+        } else {
+          statusEl.textContent = "";
+        }
+
+        if (boardEl.childElementCount !== W * H) {
+          boardEl.style.gridTemplateColumns = `repeat(${W}, 30px)`;
+          boardEl.innerHTML = "";
+          for (let i = 0; i < W * H; i++) {
+            const cell = document.createElement("div");
+            cell.className = "cell";
+            cell.dataset.i = i;
+            boardEl.appendChild(cell);
+          }
+        }
+
+        for (let i = 0; i < W * H; i++) {
+          const el = boardEl.children[i];
+          const v = state.cells[i];
+          el.className = "cell";
+          el.textContent = "";
+          if (v === ".") {
+            el.classList.add("hidden");
+          } else if (v === "F") {
+            el.classList.add("hidden", "flag");
+            el.textContent = "🚩";
+          } else if (v === "M") {
+            el.classList.add("open", "mine");
+            el.textContent = "💣";
+          } else {
+            el.classList.add("open");
+            if (v !== "0") {
+              el.textContent = v;
+              el.classList.add("c" + v);
+            }
+          }
+        }
+      }
+
+      function coords(el) {
+        const i = Number(el.dataset.i);
+        return { x: i % W, y: Math.floor(i / W) };
+      }
+
+      boardEl.addEventListener("click", (e) => {
+        const el = e.target.closest(".cell");
+        if (el) socket.emit("reveal", coords(el));
+      });
+
+      boardEl.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        const el = e.target.closest(".cell");
+        if (el) socket.emit("flag", coords(el));
+      });
+
+      // Long-press to flag on touch devices.
+      let pressTimer = null;
+      boardEl.addEventListener("touchstart", (e) => {
+        const el = e.target.closest(".cell");
+        if (!el) return;
+        pressTimer = setTimeout(() => {
+          socket.emit("flag", coords(el));
+          pressTimer = null;
+        }, 350);
+      }, { passive: true });
+      boardEl.addEventListener("touchend", () => {
+        if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+      });
+
+      document.getElementById("reset").addEventListener("click", () => {
+        socket.emit("reset");
+      });
+
+      socket.on("state", render);
+      socket.on("players", (n) => { playersEl.textContent = n; });
+    </script>
+  </body>
+</html>
