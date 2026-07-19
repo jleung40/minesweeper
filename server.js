@@ -356,6 +356,24 @@ function checkWin() {
   game.endedAt = Date.now();
 }
 
+// Chording: on an open numbered cell whose adjacent flag count equals its
+// number, reveal every un-flagged neighbour. Reuses reveal(), so a cascade,
+// a win, or a boom (if the flags were wrong) all fall out naturally.
+function chord(x, y) {
+  if (game.over || !game.started) return;
+  const i = idx(x, y);
+  if (!game.revealed[i] || game.adjacent[i] === 0) return;
+
+  const nbrs = neighbors(x, y);
+  const flags = nbrs.filter(([nx, ny]) => game.flagged[idx(nx, ny)]).length;
+  if (flags !== game.adjacent[i]) return; // not satisfied — do nothing
+
+  for (const [nx, ny] of nbrs) {
+    if (game.over) break;
+    if (!game.flagged[idx(nx, ny)]) reveal(nx, ny);
+  }
+}
+
 // Build the client-facing view. Hidden cells reveal nothing about mines.
 function viewState() {
   const cells = new Array(WIDTH * HEIGHT);
@@ -411,6 +429,12 @@ io.on("connection", (socket) => {
     const i = idx(x, y);
     if (game.revealed[i]) return;
     game.flagged[i] = !game.flagged[i];
+    io.emit("state", viewState());
+  });
+
+  socket.on("chord", ({ x, y } = {}) => {
+    if (!inBounds(x, y)) return;
+    chord(x, y);
     io.emit("state", viewState());
   });
 

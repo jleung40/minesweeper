@@ -89,7 +89,7 @@
     </div>
     <div id="status"></div>
     <div id="board" class="board"></div>
-    <div class="hint">Left-click to reveal · Right-click (or long-press) to flag · The board is shared live with everyone here.</div>
+    <div class="hint">Left-click to reveal · Right-click (or long-press) to flag · Double-click a number to reveal its neighbours when flagged · The board is shared live with everyone here.</div>
 
     <script src="/socket.io/socket.io.js"></script>
     <script>
@@ -186,6 +186,13 @@
         e.preventDefault();
         const el = e.target.closest(".cell");
         if (el) socket.emit("flag", coords(el));
+      });
+
+      // Double-click an open numbered tile to "chord": if the right number of
+      // flags surround it, reveal all its other neighbours.
+      boardEl.addEventListener("dblclick", (e) => {
+        const el = e.target.closest(".cell");
+        if (el) socket.emit("chord", coords(el));
       });
 
       // Long-press to flag on touch devices.
