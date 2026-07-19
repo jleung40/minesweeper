@@ -1,7 +1,7 @@
 import express from "express";
 import { createServer } from "http";
 import { Server } from "socket.io";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import path from "path";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -10,6 +10,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WIDTH = 16;
 const HEIGHT = 16;
 const MINES = 40;
+
+// No-guess generation: how many random boards to try before giving up and
+// falling back to a best-effort board, and how large a frontier component the
+// solver will brute-force during that check.
+const MAX_GEN_ATTEMPTS = 3000;
+const ENUM_CAP = 20; // max cells in a constraint component to enumerate
+const ENUM_NODE_BUDGET = 200000; // backtracking nodes per component before bailing
 
 // ---- Server-authoritative game state ----
 // The server owns the mine layout. Clients never receive mine positions for
@@ -42,9 +49,9 @@ function neighbors(x, y) {
   return out;
 }
 
-// Place mines after the first click so the first reveal is always safe
-// (the clicked cell and its neighbours are kept mine-free).
-function placeMines(safeX, safeY) {
+// Build one random candidate board. The first-clicked cell and its neighbours
+// are kept mine-free so the opening click always cascades.
+export function buildBoard(safeX, safeY) {
   const mineMap = new Array(WIDTH * HEIGHT).fill(false);
   const forbidden = new Set([
     idx(safeX, safeY),
@@ -68,15 +75,244 @@ function placeMines(safeX, safeY) {
       ).length;
     }
   }
+  return { mineMap, adjacent };
+}
 
-  game.mineMap = mineMap;
-  game.adjacent = adjacent;
+// ---- No-guess solver ----
+// Simulates a player who only ever makes forced (logically certain) moves,
+// starting from the opening click. Returns true iff the whole board can be
+// cleared with no guessing. Every deduction is sound: it only reveals a cell
+// when that cell is safe in every mine layout consistent with what's visible,
+// so it never gives a false "solvable".
+const UNKNOWN = 0;
+const REVEALED = 1;
+const KNOWN_MINE = 2;
+
+export function isSolvable(mineMap, adjacent, safeX, safeY) {
+  const n = WIDTH * HEIGHT;
+  const st = new Array(n).fill(UNKNOWN);
+
+  // Reveal a cell known to be safe, cascading through 0s exactly like the game.
+  const revealAt = (ci) => {
+    const stack = [ci];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (st[cur] !== UNKNOWN) continue;
+      st[cur] = REVEALED;
+      if (adjacent[cur] === 0) {
+        const cx = cur % WIDTH, cy = Math.floor(cur / WIDTH);
+        for (const [nx, ny] of neighbors(cx, cy)) {
+          const ni = idx(nx, ny);
+          if (st[ni] === UNKNOWN) stack.push(ni);
+        }
+      }
+    }
+  };
+
+  revealAt(idx(safeX, safeY));
+
+  const solvedFully = () => {
+    for (let i = 0; i < n; i++) if (!mineMap[i] && st[i] !== REVEALED) return false;
+    return true;
+  };
+
+  // Each revealed number becomes a constraint over its still-unknown neighbours:
+  // exactly `mines` of `cells` are mines.
+  const constraints = () => {
+    const list = [];
+    for (let i = 0; i < n; i++) {
+      if (st[i] !== REVEALED) continue;
+      const cx = i % WIDTH, cy = Math.floor(i / WIDTH);
+      const cells = [];
+      let known = 0;
+      for (const [nx, ny] of neighbors(cx, cy)) {
+        const ni = idx(nx, ny);
+        if (st[ni] === UNKNOWN) cells.push(ni);
+        else if (st[ni] === KNOWN_MINE) known++;
+      }
+      if (cells.length) list.push({ cells, mines: adjacent[i] - known });
+    }
+    return list;
+  };
+
+  // Rule 1: a constraint with 0 mines → all its cells are safe; a constraint
+  // whose count equals its size → all its cells are mines.
+  const basicPass = () => {
+    let changed = false;
+    for (const c of constraints()) {
+      if (c.mines === 0) {
+        for (const ci of c.cells) if (st[ci] === UNKNOWN) { revealAt(ci); changed = true; }
+      } else if (c.mines === c.cells.length) {
+        for (const ci of c.cells) if (st[ci] === UNKNOWN) { st[ci] = KNOWN_MINE; changed = true; }
+      }
+    }
+    return changed;
+  };
+
+  // Rule 2: if constraint A's cells are a subset of B's, the difference holds
+  // exactly (B.mines - A.mines) mines — which may force that difference.
+  const subsetPass = () => {
+    let changed = false;
+    const cons = constraints().map((c) => ({ cells: c.cells, set: new Set(c.cells), mines: c.mines }));
+    for (let a = 0; a < cons.length; a++) {
+      for (let b = 0; b < cons.length; b++) {
+        if (a === b) continue;
+        const A = cons[a], B = cons[b];
+        if (A.cells.length >= B.cells.length) continue;
+        if (!A.cells.every((c) => B.set.has(c))) continue;
+        const diff = B.cells.filter((c) => !A.set.has(c));
+        const diffMines = B.mines - A.mines;
+        if (diffMines === 0) {
+          for (const ci of diff) if (st[ci] === UNKNOWN) { revealAt(ci); changed = true; }
+        } else if (diffMines === diff.length) {
+          for (const ci of diff) if (st[ci] === UNKNOWN) { st[ci] = KNOWN_MINE; changed = true; }
+        }
+      }
+    }
+    return changed;
+  };
+
+  // Rule 3: brute-force each connected group of constraints. A cell that is a
+  // mine in every valid layout is a mine; safe in every layout is safe.
+  const enumPass = () => {
+    const cons = constraints();
+    if (!cons.length) return false;
+
+    const adjCell = new Map();
+    for (const c of cons)
+      for (const ci of c.cells)
+        if (!adjCell.has(ci)) adjCell.set(ci, new Set());
+    for (const c of cons)
+      for (const a of c.cells)
+        for (const b of c.cells)
+          if (a !== b) adjCell.get(a).add(b);
+
+    const seen = new Set();
+    let changed = false;
+    for (const start of adjCell.keys()) {
+      if (seen.has(start)) continue;
+      const comp = [];
+      const q = [start];
+      seen.add(start);
+      while (q.length) {
+        const cur = q.pop();
+        comp.push(cur);
+        for (const nb of adjCell.get(cur)) if (!seen.has(nb)) { seen.add(nb); q.push(nb); }
+      }
+      if (comp.length > ENUM_CAP) continue;
+
+      const compSet = new Set(comp);
+      const index = new Map(comp.map((ci, k) => [ci, k]));
+      const cc = cons
+        .filter((c) => c.cells.every((ci) => compSet.has(ci)))
+        .map((c) => ({ idxs: c.cells.map((ci) => index.get(ci)), mines: c.mines }));
+
+      const assign = new Array(comp.length).fill(-1);
+      const mineCounts = new Array(comp.length).fill(0);
+      let solutions = 0;
+      let nodes = 0;
+      let aborted = false;
+
+      const feasible = () => {
+        for (const c of cc) {
+          let mn = 0, unset = 0;
+          for (const k of c.idxs) {
+            if (assign[k] === -1) unset++;
+            else if (assign[k] === 1) mn++;
+          }
+          if (mn > c.mines || mn + unset < c.mines) return false;
+        }
+        return true;
+      };
+
+      const bt = (k) => {
+        if (aborted) return;
+        if (++nodes > ENUM_NODE_BUDGET) { aborted = true; return; }
+        if (k === comp.length) {
+          solutions++;
+          for (let j = 0; j < comp.length; j++) if (assign[j] === 1) mineCounts[j]++;
+          return;
+        }
+        for (const val of [0, 1]) {
+          assign[k] = val;
+          if (feasible()) bt(k + 1);
+        }
+        assign[k] = -1;
+      };
+      bt(0);
+
+      if (aborted || solutions === 0) continue; // couldn't decide this group
+      for (let j = 0; j < comp.length; j++) {
+        const ci = comp[j];
+        if (st[ci] !== UNKNOWN) continue;
+        if (mineCounts[j] === 0) { revealAt(ci); changed = true; }
+        else if (mineCounts[j] === solutions) { st[ci] = KNOWN_MINE; changed = true; }
+      }
+    }
+    return changed;
+  };
+
+  // Rule 4: global mine count endgame — if every remaining mine is accounted
+  // for, all other unknowns are safe; if unknowns exactly equal remaining
+  // mines, they are all mines.
+  const countPass = () => {
+    let mines = 0;
+    const unknown = [];
+    for (let i = 0; i < n; i++) {
+      if (st[i] === KNOWN_MINE) mines++;
+      else if (st[i] === UNKNOWN) unknown.push(i);
+    }
+    const remaining = MINES - mines;
+    let changed = false;
+    if (remaining === 0) {
+      for (const ci of unknown) { revealAt(ci); changed = true; }
+    } else if (remaining === unknown.length && unknown.length) {
+      for (const ci of unknown) { st[ci] = KNOWN_MINE; changed = true; }
+    }
+    return changed;
+  };
+
+  while (true) {
+    if (solvedFully()) return true;
+    if (basicPass()) continue;
+    if (subsetPass()) continue;
+    if (enumPass()) continue;
+    if (countPass()) continue;
+    return false; // stuck — the next move would be a guess
+  }
+}
+
+// Roll boards until one is fully solvable with no guessing. Falls back to the
+// last candidate (rare) so first-click never hangs.
+export function generateSolvableBoard(safeX, safeY) {
+  let last = null;
+  for (let attempt = 1; attempt <= MAX_GEN_ATTEMPTS; attempt++) {
+    const cand = buildBoard(safeX, safeY);
+    last = cand;
+    if (isSolvable(cand.mineMap, cand.adjacent, safeX, safeY)) {
+      return { ...cand, attempts: attempt, guaranteed: true };
+    }
+  }
+  return { ...last, attempts: MAX_GEN_ATTEMPTS, guaranteed: false };
+}
+
+function startBoard(safeX, safeY) {
+  const board = generateSolvableBoard(safeX, safeY);
+  game.mineMap = board.mineMap;
+  game.adjacent = board.adjacent;
   game.started = true;
+  if (board.guaranteed) {
+    console.log(`No-guess board generated in ${board.attempts} attempt(s).`);
+  } else {
+    console.warn(
+      `Could not prove a no-guess board after ${board.attempts} attempts; using best effort.`
+    );
+  }
 }
 
 function reveal(x, y) {
   if (game.over) return;
-  if (!game.started) placeMines(x, y);
+  if (!game.started) startBoard(x, y);
 
   const start = idx(x, y);
   if (game.revealed[start] || game.flagged[start]) return;
@@ -175,7 +411,13 @@ io.on("connection", (socket) => {
   });
 });
 
-const PORT = process.env.PORT || 3000;
-httpServer.listen(PORT, () => {
-  console.log(`Minesweeper running on http://localhost:${PORT}`);
-});
+// Only start listening when run directly (`node server.js`), not when imported
+// by tests.
+const isMain =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  const PORT = process.env.PORT || 3000;
+  httpServer.listen(PORT, () => {
+    console.log(`Minesweeper running on http://localhost:${PORT}`);
+  });
+}
